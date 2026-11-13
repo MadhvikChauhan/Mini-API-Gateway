@@ -1,6 +1,8 @@
 from http import HTTPStatus
 from http.client import responses
 from contextlib import asynccontextmanager
+from opcode import hasexc
+
 import httpx
 import secrets
 from fastapi import Header, Depends
@@ -38,6 +40,10 @@ dotenv.load_dotenv(ENV_FILE)
 DEV_API_KEY  = os.getenv('DEV_API_KEY')
 QA_API_KEY = os.getenv('QA_API_KEY')
 
+DEFAULT_RATE_LIMIT = 10
+RATE_LIMIT_WINDOW = 60  # seconds
+DEV_RATE_LIMIT = 50
+QA_RATE_LIMIT = 25
 
 if not DEV_API_KEY or not QA_API_KEY:
     raise RuntimeError("Required API keys are missing from environment")
@@ -82,6 +88,10 @@ def initialize_api_keys():
 
 
 ACTIVE_API_KEYS = load_api_keys()
+RATE_LIMIT_KEY_WISE = {hash_api_key(DEV_API_KEY): DEV_RATE_LIMIT,
+                       hash_api_key(QA_API_KEY): QA_RATE_LIMIT}
+
+API_RATE = {}
 
 ROLE_METHOD_MAP = {
     'admin':{
@@ -91,6 +101,33 @@ ROLE_METHOD_MAP = {
             },
     'user':{"products": ["GET", "POST"]}
 }
+
+def check_api_rate(api_key):
+    current_timestamp = time.monotonic()
+    hashed_api_key = hash_api_key(api_key)
+
+    rate_data = API_RATE.get(
+        hashed_api_key,
+        {'count': 0, 'last_updated': current_timestamp}
+    )
+
+    time_difference = current_timestamp - rate_data['last_updated']
+
+    if time_difference >= RATE_LIMIT_WINDOW:
+        rate_data['count'] = 1
+        rate_data['last_updated'] = current_timestamp
+    else:
+        rate_data['count'] += 1
+
+    API_RATE[hashed_api_key] = rate_data
+
+    limit = RATE_LIMIT_KEY_WISE.get(
+        hashed_api_key,
+        DEFAULT_RATE_LIMIT
+    )
+
+    return rate_data['count'] <= limit
+
 
 
 def generate_api_key():
