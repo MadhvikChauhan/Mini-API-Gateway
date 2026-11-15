@@ -1,8 +1,7 @@
 from http import HTTPStatus
 from http.client import responses
 from contextlib import asynccontextmanager
-from opcode import hasexc
-
+import math
 import httpx
 import secrets
 from fastapi import Header, Depends
@@ -102,9 +101,8 @@ ROLE_METHOD_MAP = {
     'user':{"products": ["GET", "POST"]}
 }
 
-def check_api_rate(api_key):
+def check_api_rate(hashed_api_key):
     current_timestamp = time.monotonic()
-    hashed_api_key = hash_api_key(api_key)
 
     rate_data = API_RATE.get(
         hashed_api_key,
@@ -116,6 +114,7 @@ def check_api_rate(api_key):
     if time_difference >= RATE_LIMIT_WINDOW:
         rate_data['count'] = 1
         rate_data['last_updated'] = current_timestamp
+        time_difference = 0
     else:
         rate_data['count'] += 1
 
@@ -126,7 +125,12 @@ def check_api_rate(api_key):
         DEFAULT_RATE_LIMIT
     )
 
-    return rate_data['count'] <= limit
+    return {
+        "allowed": rate_data['count'] <= limit,
+        "limit": limit,
+        "remaining": max(0, limit - rate_data['count']),
+        "reset_after": math.ceil(max(0, RATE_LIMIT_WINDOW - time_difference))
+    }
 
 
 
@@ -139,6 +143,8 @@ def revoke_api_key(api_key: str):
     if hashed_key not in ACTIVE_API_KEYS:
         return False
     ACTIVE_API_KEYS.pop(hashed_key)
+    if hashed_key in API_RATE:
+        API_RATE.pop(hashed_key)
     save_api_keys(ACTIVE_API_KEYS)
     return True
 
@@ -187,7 +193,7 @@ async def verify_api_key(api_key: str = Header(default=None, alias="X-API-Key"))
         )
 
 
-    return client_data
+    return client_data, hashed_key
 
 # Creating pooled client connection
 @asynccontextmanager
@@ -244,18 +250,6 @@ async def request_observability(request: Request, call_next):
 
     return response
 
-def get_user_data(user_id):
-    return 0
-
-def get_product_data(product_id):
-    return 0
-
-def get_product_list():
-    return 0
-
-def insert_user(user):
-    return 0
-
 def get_backend_url(service_name: str) -> str|None:
 
     if service_name not in BACKEND_SERVICES:
@@ -275,51 +269,35 @@ def get_service_name(request:Request):
     service_name = path_segments[2]
 
     if service_name not in BACKEND_SERVICES:
-        raise ValueError(f"Unknown backend service: {service_name}")
+        raise HTTPException(
+            status_code=404,
+            detail="Service not found"
+        )
 
     return service_name
 
-
-@router.get("/users/{user_id}", include_in_schema=False)
-def get_users(user_id):
-    try:
-        response = get_user_data(user_id)
-        return response
-    except Exception as e:
-        logging.error(e.args)
-
-
-@router.post("/users")
-def create_user(user: dict):
-    try:
-        response = insert_user(user)
-        return response
-    except Exception as e:
-        logging.error(e.args)
-
-
-@router.get("/products/{product_id}", include_in_schema=False)
-def get_products(product_id):
-    try:
-        response = get_product_data(product_id)
-        return response
-    except Exception as e:
-        logging.error(e.args)
-
-@router.get("/products")
-def list_products():
-    try:
-        response = get_product_list()
-        return response
-    except Exception as e:
-        logging.error(e.args)
-
-
-
 @router.api_route("/api/{url_path:path}", methods=['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'])
-async def general_gateway(request: Request, url_path, client_data=Depends(verify_api_key)):
+async def general_gateway(request: Request, url_path, client_details=Depends(verify_api_key)):
     try:
-        print(client_data)
+        client_data, hashed_api_key = client_details
+
+        api_rate_data = check_api_rate(hashed_api_key)
+
+        rate_headers = {
+            "X-RateLimit-Limit": str(api_rate_data["limit"]),
+            "X-RateLimit-Remaining": str(api_rate_data["remaining"]),
+            "X-RateLimit-Reset": str(api_rate_data["reset_after"])
+        }
+
+        if not api_rate_data["allowed"]:
+            rate_headers["Retry-After"] = str(api_rate_data["reset_after"])
+            raise HTTPException(
+                status_code=429,
+                detail="Request limit exceeded",
+                headers=rate_headers
+            )
+
+
         service_name = get_service_name(request)
         method = request.method
         role = client_data.get("role")
@@ -388,16 +366,17 @@ async def general_gateway(request: Request, url_path, client_data=Depends(verify
             len(response.content),
         )
 
-        # end_time = time.perf_counter()
 
         # Preserve the downstream response status and body
         return Response(
             content=response.content,
             status_code=response.status_code,
-            media_type=response.headers.get("content-type")
-
+            media_type=response.headers.get("content-type"),
+            headers=rate_headers
         )
 
+    except HTTPException:
+        raise
     except httpx.TimeoutException:
         logging.exception(
             "Downstream request timed out | id=%s",
@@ -419,25 +398,8 @@ async def general_gateway(request: Request, url_path, client_data=Depends(verify
         )
 
     except Exception:
-        logging.exception("Unexpected error in product gateway")
+        logging.exception("Unexpected error in general gateway")
         raise
-
-
-@router.get("/api/products", include_in_schema=False)
-def products_gateway():
-    pass
-
-@router.get("/api/users/{id}", include_in_schema=False)
-def user_gateway():
-    pass
-
-@router.post("/api/users", include_in_schema=False)
-def users_gateway():
-    pass
-
-
-
-
 
 app.include_router(router)
 
