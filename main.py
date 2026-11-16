@@ -41,14 +41,22 @@ QA_API_KEY = os.getenv('QA_API_KEY')
 
 DEFAULT_RATE_LIMIT = 10
 RATE_LIMIT_WINDOW = 60  # seconds
-DEV_RATE_LIMIT = 50
+DEV_RATE_LIMIT = 500
 QA_RATE_LIMIT = 25
+DEV_API_QUOTA = 10
+QA_API_QUOTA = 2000
+DEFAULT_API_QUOTA = 500
+QUOTA_DURATION = 86400
 
 if not DEV_API_KEY or not QA_API_KEY:
     raise RuntimeError("Required API keys are missing from environment")
 
 if DEV_API_KEY == QA_API_KEY:
     raise RuntimeError("API keys must be unique")
+
+CURRENT_DATE = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+CURRENT_TIMESTAMP = int(datetime.timestamp(CURRENT_DATE))
+
 
 def save_api_keys(stats):
     data = {"api_keys":stats}
@@ -76,12 +84,16 @@ def initialize_api_keys():
     auth_data = {hashed_dev_key: {
         "client": "dev",
         "role": "admin",
-        "expires_at": int(datetime.timestamp(datetime.now(timezone.utc) + timedelta(hours=1)))
+        "expires_at": int(datetime.timestamp(datetime.now(timezone.utc) + timedelta(hours=1))),
+        "quota_count": DEV_API_QUOTA,
+        "quota_expires_at": CURRENT_TIMESTAMP + QUOTA_DURATION
         },
     hashed_qa_key: {
         "client": "user",
         "role": "user",
-        "expires_at": int(datetime.timestamp(datetime.now(timezone.utc) + timedelta(hours=1)))
+        "expires_at": int(datetime.timestamp(datetime.now(timezone.utc) + timedelta(hours=1))),
+        "quota_count": QA_API_QUOTA,
+        "quota_expires_at": CURRENT_TIMESTAMP + QUOTA_DURATION
     }}
     return auth_data
 
@@ -89,6 +101,8 @@ def initialize_api_keys():
 ACTIVE_API_KEYS = load_api_keys()
 RATE_LIMIT_KEY_WISE = {hash_api_key(DEV_API_KEY): DEV_RATE_LIMIT,
                        hash_api_key(QA_API_KEY): QA_RATE_LIMIT}
+QUOTA_LIMIT_KEY_WISE = {hash_api_key(DEV_API_KEY): DEV_API_QUOTA,
+                       hash_api_key(QA_API_KEY): QA_API_QUOTA}
 
 API_RATE = {}
 
@@ -103,6 +117,7 @@ ROLE_METHOD_MAP = {
 
 def check_api_rate(hashed_api_key):
     current_timestamp = time.monotonic()
+    quota_timestamp = int(datetime.now(timezone.utc).timestamp())
 
     rate_data = API_RATE.get(
         hashed_api_key,
@@ -124,12 +139,32 @@ def check_api_rate(hashed_api_key):
         hashed_api_key,
         DEFAULT_RATE_LIMIT
     )
+    next_midnight = (
+            datetime.fromtimestamp(quota_timestamp, timezone.utc)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            + timedelta(days=1)
+    )
 
+
+    if quota_timestamp >= ACTIVE_API_KEYS[hashed_api_key]["quota_expires_at"]:
+        ACTIVE_API_KEYS[hashed_api_key]["quota_count"] = QUOTA_LIMIT_KEY_WISE.get(hashed_api_key, DEFAULT_API_QUOTA)
+        ACTIVE_API_KEYS[hashed_api_key]["quota_expires_at"] = int(next_midnight.timestamp())
+
+    daily_allowed = ACTIVE_API_KEYS[hashed_api_key]["quota_count"] > 0
+    rate_allowed = rate_data['count'] <= limit
+    if daily_allowed and rate_allowed:
+        ACTIVE_API_KEYS[hashed_api_key]["quota_count"] -= 1
+
+    save_api_keys(ACTIVE_API_KEYS)
     return {
         "allowed": rate_data['count'] <= limit,
+        "daily_allowed": daily_allowed,
         "limit": limit,
+        "daily_limit": QUOTA_LIMIT_KEY_WISE.get(hashed_api_key, DEFAULT_API_QUOTA),
         "remaining": max(0, limit - rate_data['count']),
-        "reset_after": math.ceil(max(0, RATE_LIMIT_WINDOW - time_difference))
+        "daily_remaining": max(0, ACTIVE_API_KEYS[hashed_api_key]["quota_count"]),
+        "reset_after": math.ceil(max(0, RATE_LIMIT_WINDOW - time_difference)),
+        "daily_reset_after": ACTIVE_API_KEYS[hashed_api_key]["quota_expires_at"] - quota_timestamp
     }
 
 
@@ -286,11 +321,22 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
         rate_headers = {
             "X-RateLimit-Limit": str(api_rate_data["limit"]),
             "X-RateLimit-Remaining": str(api_rate_data["remaining"]),
-            "X-RateLimit-Reset": str(api_rate_data["reset_after"])
+            "X-RateLimit-Reset": str(api_rate_data["reset_after"]),
+            "X-RateLimit-Daily-Limit": str(api_rate_data["daily_limit"]),
+            "X-RateLimit-Daily-Remaining": str(api_rate_data["daily_remaining"]),
+            "X-RateLimit-Daily-Reset": str(api_rate_data["daily_reset_after"])
         }
 
         if not api_rate_data["allowed"]:
             rate_headers["Retry-After"] = str(api_rate_data["reset_after"])
+            raise HTTPException(
+                status_code=429,
+                detail="Request limit exceeded",
+                headers=rate_headers
+            )
+
+        if not api_rate_data["daily_allowed"]:
+            rate_headers["Daily-Retry-After"] = str(api_rate_data["daily_reset_after"])
             raise HTTPException(
                 status_code=429,
                 detail="Request limit exceeded",
