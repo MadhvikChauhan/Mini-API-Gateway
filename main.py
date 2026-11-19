@@ -42,11 +42,13 @@ QA_API_KEY = os.getenv('QA_API_KEY')
 DEFAULT_RATE_LIMIT = 10
 RATE_LIMIT_WINDOW = 60  # seconds
 DEV_RATE_LIMIT = 500
-QA_RATE_LIMIT = 25
-DEV_API_QUOTA = 10
-QA_API_QUOTA = 2000
+QA_RATE_LIMIT = 250
+DEV_API_QUOTA = 5000
+QA_API_QUOTA = 2500
 DEFAULT_API_QUOTA = 500
 QUOTA_DURATION = 86400
+
+MAX_REQUEST_BODY_SIZE = 1 * 1024 * 1024
 
 if not DEV_API_KEY or not QA_API_KEY:
     raise RuntimeError("Required API keys are missing from environment")
@@ -394,6 +396,30 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
 
         client = request.app.state.http_client # Use the created connection instance
 
+        content_length = request.headers.get("content-length")
+
+        print(content_length)
+
+        if content_length and int(content_length) > MAX_REQUEST_BODY_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail="Request body too large"
+            )
+
+        exact_bytes = 0
+
+        chunks = []
+        async for chunk in request.stream():
+            exact_bytes += len(chunk)
+            print(exact_bytes)
+            if exact_bytes > MAX_REQUEST_BODY_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Request body too large"
+                )
+            chunks.append(chunk)
+
+        content = b"".join(chunks)
 
 
         response = await client.request(
@@ -401,7 +427,7 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
             url=url,
             headers=http_data,
             params=request.query_params,
-            content=await request.body(),
+            content=content,
         )
 
         logging.info(
