@@ -19,6 +19,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
+import asyncio
 
 ENV_FILE = Path(__file__).resolve().parent / "mini_gateway.env"
 logging.basicConfig(level=logging.INFO,
@@ -49,6 +50,17 @@ DEFAULT_API_QUOTA = 500
 QUOTA_DURATION = 86400
 
 MAX_REQUEST_BODY_SIZE = 1 * 1024 * 1024
+
+CLIENT_CONCURRENCY_LIMITS = {
+    "dev": 5,
+    "user": 2,
+}
+
+CLIENT_SEMAPHORES = {}
+CLIENT_LOCKS = {}
+
+CLIENT_ACTIVE_REQUESTS = {}
+
 
 if not DEV_API_KEY or not QA_API_KEY:
     raise RuntimeError("Required API keys are missing from environment")
@@ -116,6 +128,34 @@ ROLE_METHOD_MAP = {
             },
     'user':{"products": ["GET", "POST"]}
 }
+
+def initialize_client_concurrency():
+
+    for client in CLIENT_CONCURRENCY_LIMITS:
+        CLIENT_LOCKS[client] = asyncio.Lock()
+        CLIENT_ACTIVE_REQUESTS[client] = 0
+        
+
+
+def initialize_client_semaphores():
+    for client, limit in CLIENT_CONCURRENCY_LIMITS.items():
+        CLIENT_SEMAPHORES[client] = asyncio.BoundedSemaphore(limit)
+
+async def acquire_client_slot(client):
+    async with CLIENT_LOCKS[client]:
+        if CLIENT_ACTIVE_REQUESTS[client] >= CLIENT_CONCURRENCY_LIMITS[client]:
+            return False
+
+        CLIENT_ACTIVE_REQUESTS[client] += 1
+        return True
+
+async def release_client_slot(client):
+    async with CLIENT_LOCKS[client]:
+        if CLIENT_ACTIVE_REQUESTS[client] > 0:
+            CLIENT_ACTIVE_REQUESTS[client] -= 1
+            return True
+
+        return False
 
 def check_api_rate(hashed_api_key):
     current_timestamp = time.monotonic()
@@ -235,8 +275,9 @@ async def verify_api_key(api_key: str = Header(default=None, alias="X-API-Key"))
 # Creating pooled client connection
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    initialize_client_concurrency()
     app.state.http_client = httpx.AsyncClient(
-        timeout=10.0
+        timeout=100.0
     )
     logging.info("Shared HTTPX client initialized")
     try:
@@ -317,7 +358,6 @@ def get_service_name(request:Request):
 async def general_gateway(request: Request, url_path, client_details=Depends(verify_api_key)):
     try:
         client_data, hashed_api_key = client_details
-
         api_rate_data = check_api_rate(hashed_api_key)
 
         rate_headers = {
@@ -396,47 +436,52 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
 
         client = request.app.state.http_client # Use the created connection instance
 
-        content_length = request.headers.get("content-length")
+        client_type = client_data["client"]
+        acquired = await acquire_client_slot(client_type)
 
-        print(content_length)
+        if not acquired:
+            raise HTTPException(status_code=429, detail="Concurrency limit exceeded")
 
-        if content_length and int(content_length) > MAX_REQUEST_BODY_SIZE:
-            raise HTTPException(
-                status_code=413,
-                detail="Request body too large"
-            )
+        try:
+            content_length = request.headers.get("content-length")
 
-        exact_bytes = 0
-
-        chunks = []
-        async for chunk in request.stream():
-            exact_bytes += len(chunk)
-            print(exact_bytes)
-            if exact_bytes > MAX_REQUEST_BODY_SIZE:
+            if content_length and int(content_length) > MAX_REQUEST_BODY_SIZE:
                 raise HTTPException(
                     status_code=413,
                     detail="Request body too large"
                 )
-            chunks.append(chunk)
 
-        content = b"".join(chunks)
+            exact_bytes = 0
 
+            chunks = []
+            async for chunk in request.stream():
+                exact_bytes += len(chunk)
+                if exact_bytes > MAX_REQUEST_BODY_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Request body too large"
+                    )
+                chunks.append(chunk)
 
-        response = await client.request(
-            method=method,
-            url=url,
-            headers=http_data,
-            params=request.query_params,
-            content=content,
-        )
+            content = b"".join(chunks)
 
-        logging.info(
-            "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
-            req_id,
-            response.status_code,
-            response.headers.get("content-type"),
-            len(response.content),
-        )
+            response = await client.request(
+                method=method,
+                url=url,
+                headers=http_data,
+                params=request.query_params,
+                content=content,
+            )
+
+            logging.info(
+                "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
+                req_id,
+                response.status_code,
+                response.headers.get("content-type"),
+                len(response.content),
+            )
+        finally:
+            await release_client_slot(client_type)
 
 
         # Preserve the downstream response status and body
