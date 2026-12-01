@@ -20,6 +20,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 import asyncio
+from collections import deque
+import random
+
+from sqlalchemy.orm import InstanceEvents
 
 ENV_FILE = Path(__file__).resolve().parent / "mini_gateway.env"
 logging.basicConfig(level=logging.INFO,
@@ -36,11 +40,40 @@ BACKEND_SERVICES = {
     "inventory": "http://127.0.0.1:10005",
 }
 
+BACKEND_POOLS = {
+    "products": ["http://127.0.0.1:10001", "http://127.0.0.1:10010", "http://127.0.0.1:10011", "http://127.0.0.1:10012"],
+    "users": ["http://127.0.0.1:10006"],
+    "orders": ["http://127.0.0.1:10003"],
+    "payments": ["http://127.0.0.1:10004"],
+    "inventory": ["http://127.0.0.1:10005"],
+}
+
+ROLLING_WINDOW_SIZE = 5
+INSTANCE_METRICS = dict()
+ROUND_ROBBIN_QUEUE = dict()
+SCHEDULING_CYCLE_SIZE = dict()
+REQUESTS_INSTANCE_WISE = dict()
+FASTEST_SERVER_REQUEST_COUNT = dict()
+FASTEST_SERVER = dict()
+SEQUENCE = dict()
+
+for service, instances in BACKEND_POOLS.items():
+
+    for instance in instances:
+        INSTANCE_METRICS[instance] = deque(maxlen=ROLLING_WINDOW_SIZE)
+
+    ROUND_ROBBIN_QUEUE[service] = deque(maxlen=len(instances))
+    SCHEDULING_CYCLE_SIZE[service] = len(instances) * ROLLING_WINDOW_SIZE
+    REQUESTS_INSTANCE_WISE[service] = 0
+    FASTEST_SERVER_REQUEST_COUNT[service] = 0
+    FASTEST_SERVER[service] = None
+    SEQUENCE[service] = []
+
 dotenv.load_dotenv(ENV_FILE)
 DEV_API_KEY  = os.getenv('DEV_API_KEY')
 QA_API_KEY = os.getenv('QA_API_KEY')
 
-DEFAULT_RATE_LIMIT = 10
+DEFAULT_RATE_LIMIT = 100
 RATE_LIMIT_WINDOW = 60  # seconds
 DEV_RATE_LIMIT = 500
 QA_RATE_LIMIT = 250
@@ -238,6 +271,13 @@ def register_api_key(client: str, role: str, expiry_hours:float=1):
     save_api_keys(ACTIVE_API_KEYS)
     return new_key
 
+def record_response_time(duration, base_url):
+    if base_url not in INSTANCE_METRICS:
+        raise ValueError(f"url {base_url} not supported")
+    INSTANCE_METRICS[base_url].append(duration)
+
+
+
 async def verify_api_key(api_key: str = Header(default=None, alias="X-API-Key")):
     if not api_key:
         raise HTTPException(
@@ -328,12 +368,78 @@ async def request_observability(request: Request, call_next):
 
     return response
 
-def get_backend_url(service_name: str) -> str|None:
+def get_backend_url(service_name: str) -> list[str]|None:
 
-    if service_name not in BACKEND_SERVICES:
+    if service_name not in BACKEND_POOLS:
         raise ValueError(f"Backend service '{service_name}' not found")
 
-    return BACKEND_SERVICES[service_name]
+    return BACKEND_POOLS[service_name]
+
+def get_target_url(base_urls, service_name):
+    if len(base_urls) == 1:
+        return base_urls[0]
+
+    global FASTEST_SERVER, FASTEST_SERVER_REQUEST_COUNT, SEQUENCE
+
+    warmup_complete = all(
+        len(INSTANCE_METRICS[url]) == ROLLING_WINDOW_SIZE
+        for url in base_urls
+    )
+
+    if not warmup_complete:
+        if not ROUND_ROBBIN_QUEUE[service_name]:
+            ROUND_ROBBIN_QUEUE[service_name].extend(base_urls)
+
+
+        candidate_url = ROUND_ROBBIN_QUEUE[service_name].popleft()
+        ROUND_ROBBIN_QUEUE[service_name].append(candidate_url)
+        return candidate_url
+
+
+
+    else:
+        # Assumed windows of each instance to be full
+        # Calculate average response time
+        if not SEQUENCE[service_name]:
+            min_avg_time = float("inf")
+
+
+            for url in base_urls:
+                print(f"url: {url}")
+                average_time = sum(INSTANCE_METRICS[url]) / ROLLING_WINDOW_SIZE
+                average_time = round(average_time, 2)
+
+                print(INSTANCE_METRICS[url])
+                print(average_time)
+                if average_time < min_avg_time:
+                    FASTEST_SERVER[service_name] = url
+                    min_avg_time = average_time
+
+            print(f"fastest_server :{FASTEST_SERVER[service_name]}")
+            FASTEST_SERVER_REQUEST_COUNT[service_name] = int(0.4 * SCHEDULING_CYCLE_SIZE[service_name])
+
+            ROUND_ROBBIN_QUEUE[service_name].clear()
+
+            for url in base_urls:
+                if url != FASTEST_SERVER[service_name]:
+                    ROUND_ROBBIN_QUEUE[service_name].append(url)
+
+
+            SEQUENCE[service_name] = [1] * FASTEST_SERVER_REQUEST_COUNT[service_name]
+            SEQUENCE[service_name].extend([0]*(SCHEDULING_CYCLE_SIZE[service_name]-FASTEST_SERVER_REQUEST_COUNT[service_name]))
+            random.shuffle(SEQUENCE[service_name])
+
+        value = SEQUENCE[service_name].pop(0)
+        if value:
+            print(f"Fastest server is selected: {FASTEST_SERVER[service_name]}")
+            return FASTEST_SERVER[service_name]
+
+        else:
+            candidate_url = ROUND_ROBBIN_QUEUE[service_name].popleft()
+            ROUND_ROBBIN_QUEUE[service_name].append(candidate_url)
+            print("candidate_url:", candidate_url)
+            return candidate_url
+
 
 
 def get_service_name(request:Request):
@@ -412,7 +518,10 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                 detail="You are not authorized to perform this operation"
             )
 
-        base_url = get_backend_url(service_name)
+        base_urls = get_backend_url(service_name)
+
+        base_url = get_target_url(base_urls, service_name)
+
         backend_path = url_path[len(service_name):].lstrip("/")
         url = f"{base_url}/{service_name}"
 
@@ -464,7 +573,7 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                 chunks.append(chunk)
 
             content = b"".join(chunks)
-
+            start = time.perf_counter()
             response = await client.request(
                 method=method,
                 url=url,
@@ -472,6 +581,12 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                 params=request.query_params,
                 content=content,
             )
+
+            duration_ms = (time.perf_counter() - start) * 1000
+
+            if 200 <= response.status_code < 300:
+                record_response_time(duration_ms, base_url)
+                REQUESTS_INSTANCE_WISE[service_name] += 1
 
             logging.info(
                 "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
