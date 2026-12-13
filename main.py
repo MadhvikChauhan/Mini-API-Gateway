@@ -1,16 +1,12 @@
-from http import HTTPStatus
-from http.client import responses
 from contextlib import asynccontextmanager
 import math
 import httpx
 import secrets
 from fastapi import Header, Depends
-from fastapi import FastAPI, APIRouter, Request, status, Response, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, APIRouter, Request, Response, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 import logging
-import requests
 import uuid
 import time
 import dotenv
@@ -23,22 +19,53 @@ import asyncio
 from collections import deque
 import random
 
-from sqlalchemy.orm import InstanceEvents
-
-ENV_FILE = Path(__file__).resolve().parent / "mini_gateway.env"
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-                    filename="app.log"
-                    )
-file_path = Path(__file__).resolve().parent / "config.json"
-
-BACKEND_SERVICES = {
-    "products": "http://127.0.0.1:10001",
-    "users": "http://127.0.0.1:10006",
-    "orders": "http://127.0.0.1:10003",
-    "payments": "http://127.0.0.1:10004",
-    "inventory": "http://127.0.0.1:10005",
+# HTTP headers that apply only to a single connection
+# and should not be forwarded between gateway and backend.
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-connection",
+    "host",
 }
+# application secrets and environment variables.
+ENV_FILE = Path(__file__).resolve().parent / "mini_gateway.env"
+
+# Absolute path to the JSON file used for API key
+# persistence, including client details and expiry.
+CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
+
+
+# --------------------------------------------------
+# APPLICATION LOGGING CONFIGURATION
+# --------------------------------------------------
+
+# Configure application logging.
+# INFO level captures general application activity,
+# while the format includes timestamp, logger name,
+# severity and message.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    filename="app.log"
+)
+
+# --------------------------------------------------
+# BACKEND SERVICE CONFIGURATION
+# --------------------------------------------------
+
+# Maps each logical service name to its available
+# backend instances.
+#
+# Multiple URLs represent multiple instances of the
+# same service and are used by the load balancer.
+#
+# A single URL represents a service with one instance.
 
 BACKEND_POOLS = {
     "products": ["http://127.0.0.1:10001", "http://127.0.0.1:10010", "http://127.0.0.1:10011", "http://127.0.0.1:10012"],
@@ -48,14 +75,40 @@ BACKEND_POOLS = {
     "inventory": ["http://127.0.0.1:10005"],
 }
 
+# --------------------------------------------------
+# LOAD BALANCING CONFIGURATION
+# --------------------------------------------------
+
+# Number of recent successful response-time samples
+# retained for each backend instance.
 ROLLING_WINDOW_SIZE = 5
+
+# Stores rolling response-time metrics for each backend instance.
 INSTANCE_METRICS = dict()
+
+# Maintains the round-robin scheduling queue for each service.
 ROUND_ROBBIN_QUEUE = dict()
+
+# Total scheduling slots in one adaptive load-balancing cycle.
 SCHEDULING_CYCLE_SIZE = dict()
+
+# Tracks the number of successful downstream responses per service.
 REQUESTS_INSTANCE_WISE = dict()
+
+# Number of scheduling slots allocated to the fastest instance.
 FASTEST_SERVER_REQUEST_COUNT = dict()
+
+# Stores the fastest backend instance identified for each service.
 FASTEST_SERVER = dict()
+
+# Stores the adaptive scheduling pattern for each service.
+# 1 = select the fastest instance.
+# 0 = select an instance using round robin.
 SEQUENCE = dict()
+
+# Number of retries allowed after the initial backend attempt.
+# Total maximum attempts = MAX_RETRIES + 1.
+MAX_RETRIES = 2
 
 for service, instances in BACKEND_POOLS.items():
 
@@ -73,50 +126,107 @@ dotenv.load_dotenv(ENV_FILE)
 DEV_API_KEY  = os.getenv('DEV_API_KEY')
 QA_API_KEY = os.getenv('QA_API_KEY')
 
+# --------------------------------------------------
+# TRAFFIC MANAGEMENT CONFIGURATION
+# --------------------------------------------------
+
+# Maximum number of requests allowed within the
+# configured rate-limit window for an unlisted API key.
 DEFAULT_RATE_LIMIT = 100
-RATE_LIMIT_WINDOW = 60  # seconds
+
+# Duration of the rate-limiting window in seconds.
+RATE_LIMIT_WINDOW = 60
+
+# Rate limits assigned to individual API keys.
 DEV_RATE_LIMIT = 500
 QA_RATE_LIMIT = 250
+
+# Daily request quotas assigned to individual API keys.
 DEV_API_QUOTA = 5000
 QA_API_QUOTA = 2500
+
+# Default daily quota for API keys without a specific quota.
 DEFAULT_API_QUOTA = 500
+
+# Duration of the daily quota period in seconds.
 QUOTA_DURATION = 86400
 
+
+# --------------------------------------------------
+# REQUEST SIZE CONFIGURATION
+# --------------------------------------------------
+
+# Maximum request body size accepted by the gateway (1 MiB).
 MAX_REQUEST_BODY_SIZE = 1 * 1024 * 1024
 
+
+# --------------------------------------------------
+# CLIENT CONCURRENCY CONFIGURATION
+# --------------------------------------------------
+
+# Maximum number of simultaneous requests permitted
+# for each client type.
 CLIENT_CONCURRENCY_LIMITS = {
     "dev": 5,
     "user": 2,
 }
 
+# Stores concurrency semaphores for each client.
 CLIENT_SEMAPHORES = {}
+
+# Stores asynchronous locks used to synchronize
+# concurrent access to client request counters.
 CLIENT_LOCKS = {}
 
+# Tracks the number of currently active requests
+# for each client.
 CLIENT_ACTIVE_REQUESTS = {}
 
 
+# --------------------------------------------------
+# ENVIRONMENT VALIDATION
+# --------------------------------------------------
+
+# Ensure that both required API keys are configured
+# and that they are different from each other.
 if not DEV_API_KEY or not QA_API_KEY:
     raise RuntimeError("Required API keys are missing from environment")
 
 if DEV_API_KEY == QA_API_KEY:
     raise RuntimeError("API keys must be unique")
 
+
+# --------------------------------------------------
+# QUOTA DATE INITIALIZATION
+# --------------------------------------------------
+
+# Get the current UTC date with the time set to midnight.
+# Used to initialize the daily API quota expiry timestamp.
 CURRENT_DATE = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+# Convert the UTC midnight date into a Unix timestamp.
 CURRENT_TIMESTAMP = int(datetime.timestamp(CURRENT_DATE))
 
+# --------------------------------------------------
+# API KEY PERSISTENCE AND AUTHENTICATION
+# --------------------------------------------------
 
+# Stores API key details in the JSON configuration file.
+# API keys are stored using their SHA-256 hashes.
 def save_api_keys(stats):
     data = {"api_keys":stats}
-    with open(file_path, 'w') as f:
+    with open(CONFIG_FILE, 'w') as f:
         json.dump(data, f, indent=4)
 
+# Generates a SHA-256 hash of the supplied API key.
 def hash_api_key(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
-
+# Loads existing API key records from the configuration file.
+# If the file does not exist, initializes and saves the default keys.
 def load_api_keys():
-    if file_path.exists():
-        with open(file_path, 'r') as f:
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, 'r') as f:
             data = json.load(f)
             return data['api_keys']
 
@@ -125,6 +235,8 @@ def load_api_keys():
         save_api_keys(initial_data)
         return initial_data
 
+# Creates the initial API key records for DEV and QA clients.
+# Each record includes client details, role, expiry and daily quota.
 def initialize_api_keys():
     dev_api_key, qa_api_key = DEV_API_KEY, QA_API_KEY
     hashed_dev_key, hashed_qa_key = hash_api_key(dev_api_key), hash_api_key(qa_api_key)
@@ -144,14 +256,22 @@ def initialize_api_keys():
     }}
     return auth_data
 
-
+# Stores all active API key records, indexed by their hashes.
 ACTIVE_API_KEYS = load_api_keys()
+
+# Maps API key hashes to their respective per-minute rate limits.
 RATE_LIMIT_KEY_WISE = {hash_api_key(DEV_API_KEY): DEV_RATE_LIMIT,
                        hash_api_key(QA_API_KEY): QA_RATE_LIMIT}
+
+# Maps API key hashes to their respective daily request quotas.
 QUOTA_LIMIT_KEY_WISE = {hash_api_key(DEV_API_KEY): DEV_API_QUOTA,
                        hash_api_key(QA_API_KEY): QA_API_QUOTA}
 
+# Tracks request counts and timestamps for rate limiting.
 API_RATE = {}
+
+# Defines the HTTP methods each role can access
+# for each backend service.
 
 ROLE_METHOD_MAP = {
     'admin':{
@@ -265,8 +385,12 @@ def register_api_key(client: str, role: str, expiry_hours:float=1):
         raise ValueError(f"Invalid duration: {expiry_hours}")
     new_key = generate_api_key()
     hashed_new_key = hash_api_key(new_key)
+
     ACTIVE_API_KEYS[hashed_new_key] = {'client':client, 'role':role,
-                                "expires_at": int(datetime.timestamp(datetime.now(timezone.utc) + timedelta(hours=expiry_hours)))}
+                                "expires_at": int(datetime.timestamp(datetime.now(timezone.utc) + timedelta(hours=expiry_hours))),
+                                       "quota_count": QUOTA_LIMIT_KEY_WISE.get(hashed_new_key, DEFAULT_API_QUOTA),
+                                       "quota_expires_at": CURRENT_TIMESTAMP + QUOTA_DURATION
+                                       }
 
     save_api_keys(ACTIVE_API_KEYS)
     return new_key
@@ -375,9 +499,18 @@ def get_backend_url(service_name: str) -> list[str]|None:
 
     return BACKEND_POOLS[service_name]
 
-def get_target_url(base_urls, service_name):
+def get_target_url(base_urls, service_name, excluded_instances=None):
+
+    if excluded_instances is None:
+        excluded_instances = set()
+
     if len(base_urls) == 1:
-        return base_urls[0]
+        if base_urls[0] not in excluded_instances:
+            return base_urls[0]
+        raise HTTPException(
+            status_code=503,
+            detail="No available backend instances for this service"
+            )
 
     global FASTEST_SERVER, FASTEST_SERVER_REQUEST_COUNT, SEQUENCE
 
@@ -387,13 +520,34 @@ def get_target_url(base_urls, service_name):
     )
 
     if not warmup_complete:
+        expected_pool = base_urls
+        missing_instances = [
+            url for url in expected_pool
+            if url not in ROUND_ROBBIN_QUEUE[service_name]
+        ]
+
+        ROUND_ROBBIN_QUEUE[service_name].extend(missing_instances)
+
         if not ROUND_ROBBIN_QUEUE[service_name]:
-            ROUND_ROBBIN_QUEUE[service_name].extend(base_urls)
+            raise HTTPException(
+                status_code=503,
+                detail="No available backend instances for this service"
+            )
 
+        queue = ROUND_ROBBIN_QUEUE[service_name]
+        queue_length = len(queue)
 
-        candidate_url = ROUND_ROBBIN_QUEUE[service_name].popleft()
-        ROUND_ROBBIN_QUEUE[service_name].append(candidate_url)
-        return candidate_url
+        for _ in range(queue_length):
+            candidate_url = queue.popleft()
+            queue.append(candidate_url)
+
+            if candidate_url not in excluded_instances:
+                return candidate_url
+
+        raise HTTPException(
+            status_code=503,
+            detail="No available backend instances for this service"
+        )
 
 
 
@@ -405,17 +559,16 @@ def get_target_url(base_urls, service_name):
 
 
             for url in base_urls:
-                print(f"url: {url}")
+
                 average_time = sum(INSTANCE_METRICS[url]) / ROLLING_WINDOW_SIZE
                 average_time = round(average_time, 2)
 
-                print(INSTANCE_METRICS[url])
-                print(average_time)
+
                 if average_time < min_avg_time:
                     FASTEST_SERVER[service_name] = url
                     min_avg_time = average_time
 
-            print(f"fastest_server :{FASTEST_SERVER[service_name]}")
+
             FASTEST_SERVER_REQUEST_COUNT[service_name] = int(0.4 * SCHEDULING_CYCLE_SIZE[service_name])
 
             ROUND_ROBBIN_QUEUE[service_name].clear()
@@ -429,16 +582,55 @@ def get_target_url(base_urls, service_name):
             SEQUENCE[service_name].extend([0]*(SCHEDULING_CYCLE_SIZE[service_name]-FASTEST_SERVER_REQUEST_COUNT[service_name]))
             random.shuffle(SEQUENCE[service_name])
 
+        # else:
+        #     if not excluded_instances:
+        #         for url in base_urls:
+        #             if url != FASTEST_SERVER[service_name] and url not in ROUND_ROBBIN_QUEUE[service_name]:
+        #                 ROUND_ROBBIN_QUEUE[service_name].append(url)
+
         value = SEQUENCE[service_name].pop(0)
         if value:
-            print(f"Fastest server is selected: {FASTEST_SERVER[service_name]}")
-            return FASTEST_SERVER[service_name]
+            fastest_server = FASTEST_SERVER[service_name]
+
+            if fastest_server not in excluded_instances:
+                return fastest_server
+
+            eligible_instances = [
+                url for url in base_urls
+                if url not in excluded_instances
+            ]
+            if not eligible_instances:
+                raise HTTPException(
+                    status_code=503,
+                    detail="No available backend instances for this service"
+                )
+
+            fastest_server = min(
+                eligible_instances,
+                key=lambda url: sum(INSTANCE_METRICS[url]) / len(INSTANCE_METRICS[url])
+            )
+
+
+            return fastest_server
 
         else:
-            candidate_url = ROUND_ROBBIN_QUEUE[service_name].popleft()
-            ROUND_ROBBIN_QUEUE[service_name].append(candidate_url)
-            print("candidate_url:", candidate_url)
-            return candidate_url
+
+            queue = ROUND_ROBBIN_QUEUE[service_name]
+            queue_length = len(queue)
+
+            for _ in range(queue_length):
+                candidate_url = queue.popleft()
+
+                # Your implementation here
+                if candidate_url not in excluded_instances:
+                    queue.append(candidate_url)
+                    return candidate_url
+
+                queue.append(candidate_url)
+
+            raise HTTPException(status_code=503,
+                                detail="No available backend instances for this service")
+
 
 
 
@@ -452,7 +644,7 @@ def get_service_name(request:Request):
 
     service_name = path_segments[2]
 
-    if service_name not in BACKEND_SERVICES:
+    if service_name not in BACKEND_POOLS:
         raise HTTPException(
             status_code=404,
             detail="Service not found"
@@ -463,7 +655,10 @@ def get_service_name(request:Request):
 @router.api_route("/api/{url_path:path}", methods=['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'])
 async def general_gateway(request: Request, url_path, client_details=Depends(verify_api_key)):
     try:
+        # Retrieve the client details already validated by the API-key dependency.
         client_data, hashed_api_key = client_details
+
+        # Apply the client's per-minute rate limit and daily API quota.
         api_rate_data = check_api_rate(hashed_api_key)
 
         rate_headers = {
@@ -475,6 +670,7 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
             "X-RateLimit-Daily-Reset": str(api_rate_data["daily_reset_after"])
         }
 
+        # Reject the request if either traffic limit has been exceeded.
         if not api_rate_data["allowed"]:
             rate_headers["Retry-After"] = str(api_rate_data["reset_after"])
             raise HTTPException(
@@ -491,11 +687,12 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                 headers=rate_headers
             )
 
-
+        # Identify which backend service the incoming URL targets.
         service_name = get_service_name(request)
         method = request.method
         role = client_data.get("role")
 
+        # Check whether the client's role permits access to this service and method.
         role_permissions = ROLE_METHOD_MAP.get(role)
 
         if role_permissions is None:
@@ -518,31 +715,35 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                 detail="You are not authorized to perform this operation"
             )
 
+        # Retrieve the service's backend pool and initialize the per-request exclusion set.
         base_urls = get_backend_url(service_name)
-
-        base_url = get_target_url(base_urls, service_name)
-
-        backend_path = url_path[len(service_name):].lstrip("/")
-        url = f"{base_url}/{service_name}"
-
-        if backend_path:
-            url = f"{url}/{backend_path}"
-
+        excluded_instances = set()
 
         # Reuse the request ID created by middleware
         req_id = request.state.request_id
 
         # Forward incoming headers and attach the same request ID
         http_data = dict(request.headers)
-        http_data.pop("x-api-key", None)
-        http_data["X-Request-ID"] = req_id
+        hop_by_hop_headers = HOP_BY_HOP_HEADERS.copy()
 
-        logging.info(
-            "Forwarding request | id=%s | url=%s",
-            req_id,
-            f"{url}",
+        connection_headers = http_data.get("connection", "")
+
+        hop_by_hop_headers.update(
+            header.strip().lower()
+            for header in connection_headers.split(",")
+            if header.strip()
         )
 
+        for header in hop_by_hop_headers:
+            http_data.pop(header, None)
+
+        http_data.pop("x-api-key", None)
+        http_data.pop("x-request-id", None)
+        http_data["X-Request-ID"] = req_id
+
+
+
+        # Get the shared HTTP client and identify the authenticated client's concurrency group.
         client = request.app.state.http_client # Use the created connection instance
 
         client_type = client_data["client"]
@@ -552,6 +753,7 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
             raise HTTPException(status_code=429, detail="Concurrency limit exceeded")
 
         try:
+            # Enforce the request-body size limit before forwarding the payload.
             content_length = request.headers.get("content-length")
 
             if content_length and int(content_length) > MAX_REQUEST_BODY_SIZE:
@@ -572,34 +774,84 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                     )
                 chunks.append(chunk)
 
+            # Buffer the body once so the same payload can be reused for retry attempts.
             content = b"".join(chunks)
-            start = time.perf_counter()
-            response = await client.request(
-                method=method,
-                url=url,
-                headers=http_data,
-                params=request.query_params,
-                content=content,
-            )
+            backend_path = url_path[len(service_name):].lstrip("/")
 
-            duration_ms = (time.perf_counter() - start) * 1000
+            # Select a backend and forward the request, retrying eligible connection failures.
 
-            if 200 <= response.status_code < 300:
-                record_response_time(duration_ms, base_url)
-                REQUESTS_INSTANCE_WISE[service_name] += 1
+            for attempt in range(MAX_RETRIES + 1):
 
-            logging.info(
-                "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
-                req_id,
-                response.status_code,
-                response.headers.get("content-type"),
-                len(response.content),
-            )
+                base_url = get_target_url(
+                    base_urls,
+                    service_name,
+                    excluded_instances
+                )
+
+                url = f"{base_url}/{service_name}"
+
+                if backend_path:
+                    url = f"{url}/{backend_path}"
+
+                logging.info(
+                    "Forwarding request | id=%s | url=%s | attempt=%s",
+                    req_id,
+                    url,
+                    attempt + 1
+                )
+
+                start = time.perf_counter()
+
+                try:
+                    response = await client.request(
+                        method=method,
+                        url=url,
+                        headers=http_data,
+                        params=request.query_params,
+                        content=content,
+                    )
+
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+
+                    excluded_instances.add(base_url)
+
+                    logging.warning(
+                        "Backend connection failed | id=%s | backend=%s | attempt=%s",
+                        req_id,
+                        base_url,
+                        attempt + 1,
+                        exc_info=True
+                    )
+
+                    if (
+                            attempt == MAX_RETRIES
+                            or len(excluded_instances) == len(base_urls)
+                    ):
+                        raise
+
+                    continue
+
+                # Measure the downstream response time and update metrics for successful responses.
+                duration_ms = (time.perf_counter() - start) * 1000
+
+                if 200 <= response.status_code < 300:
+                    record_response_time(duration_ms, base_url)
+                    REQUESTS_INSTANCE_WISE[service_name] += 1
+
+                    logging.info(
+                        "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
+                        req_id,
+                        response.status_code,
+                        response.headers.get("content-type"),
+                        len(response.content),
+                    )
+
+                break
         finally:
+            # Release the client's concurrency slot, including when forwarding fails.
             await release_client_slot(client_type)
 
-
-        # Preserve the downstream response status and body
+        # Return the downstream response with its status and body, plus gateway rate-limit headers.
         return Response(
             content=response.content,
             status_code=response.status_code,
