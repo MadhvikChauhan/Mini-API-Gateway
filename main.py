@@ -282,6 +282,12 @@ ROLE_METHOD_MAP = {
     'user':{"products": ["GET", "POST"]}
 }
 
+# Timeout configuration
+CONNECT_TIMEOUT = float(os.getenv("CONNECT_TIMEOUT", 10.0))
+READ_TIMEOUT = float(os.getenv("READ_TIMEOUT", 30.0))
+WRITE_TIMEOUT = float(os.getenv("WRITE_TIMEOUT", 30.0))
+POOL_TIMEOUT = float(os.getenv("POOL_TIMEOUT", 10.0))
+
 def initialize_client_concurrency():
 
     for client in CLIENT_CONCURRENCY_LIMITS:
@@ -440,9 +446,15 @@ async def verify_api_key(api_key: str = Header(default=None, alias="X-API-Key"))
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_client_concurrency()
-    app.state.http_client = httpx.AsyncClient(
-        timeout=100.0
+
+    timeout_config = httpx.Timeout(
+        connect=CONNECT_TIMEOUT,
+        read=READ_TIMEOUT,
+        write=WRITE_TIMEOUT,
+        pool=POOL_TIMEOUT
     )
+
+    app.state.http_client = httpx.AsyncClient(timeout=timeout_config)
     logging.info("Shared HTTPX client initialized")
     try:
         yield
@@ -453,7 +465,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 router = APIRouter()
-TIMEOUT = (10,30)
+
 
 @app.middleware("http")
 async def request_observability(request: Request, call_next):
@@ -861,6 +873,15 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
 
     except HTTPException:
         raise
+    except httpx.PoolTimeout:
+        logging.exception(
+            "HTTP connection pool exhausted | id=%s",
+            getattr(request.state, "request_id", "unknown"),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Gateway connection pool exhausted",
+        )
     except httpx.TimeoutException:
         logging.exception(
             "Downstream request timed out | id=%s",
