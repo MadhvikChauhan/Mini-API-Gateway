@@ -19,6 +19,9 @@ import asyncio
 from collections import deque
 import random
 
+# application secrets and environment variables.
+ENV_FILE = Path(__file__).resolve().parent / "mini_gateway.env"
+dotenv.load_dotenv(ENV_FILE)
 # HTTP headers that apply only to a single connection
 # and should not be forwarded between gateway and backend.
 HOP_BY_HOP_HEADERS = {
@@ -33,8 +36,7 @@ HOP_BY_HOP_HEADERS = {
     "proxy-connection",
     "host",
 }
-# application secrets and environment variables.
-ENV_FILE = Path(__file__).resolve().parent / "mini_gateway.env"
+
 
 # Absolute path to the JSON file used for API key
 # persistence, including client details and expiry.
@@ -103,17 +105,32 @@ FASTEST_SERVER = dict()
 
 # Stores the adaptive scheduling pattern for each service.
 # 1 = select the fastest instance.
-# 0 = select an instance using round robin.
+# 0 = select an instance using round-robin.
 SEQUENCE = dict()
 
 # Number of retries allowed after the initial backend attempt.
 # Total maximum attempts = MAX_RETRIES + 1.
 MAX_RETRIES = 2
 
+# Circuit breaker configuration
+CIRCUIT_CONFIG = dict()
+CLOSED_STATUS = "closed"
+OPENED_STATUS = "opened"
+HALF_OPENED_STATUS = "half_opened"
+FAILURE_THRESHOLD=int(os.getenv("FAILURE_THRESHOLD", 5))
+RECOVERY_TIMEOUT=int(os.getenv("RECOVERY_TIMEOUT", 30))
+HALF_OPENED_LIMIT=int(os.getenv("HALF_OPENED_LIMIT", 1))
+
 for service, instances in BACKEND_POOLS.items():
 
     for instance in instances:
         INSTANCE_METRICS[instance] = deque(maxlen=ROLLING_WINDOW_SIZE)
+        CIRCUIT_CONFIG[instance] = {
+            'status': CLOSED_STATUS,
+            'failure_count': 0,
+            'retry_after': None,
+            'half_opened_count': 0
+        }
 
     ROUND_ROBBIN_QUEUE[service] = deque(maxlen=len(instances))
     SCHEDULING_CYCLE_SIZE[service] = len(instances) * ROLLING_WINDOW_SIZE
@@ -447,6 +464,8 @@ async def verify_api_key(api_key: str = Header(default=None, alias="X-API-Key"))
 async def lifespan(app: FastAPI):
     initialize_client_concurrency()
 
+    app.state.circuit_lock = asyncio.Lock()
+
     timeout_config = httpx.Timeout(
         connect=CONNECT_TIMEOUT,
         read=READ_TIMEOUT,
@@ -511,137 +530,250 @@ def get_backend_url(service_name: str) -> list[str]|None:
 
     return BACKEND_POOLS[service_name]
 
-def get_target_url(base_urls, service_name, excluded_instances=None):
+def get_eligible_instances(base_urls, excluded_instances=None):
 
     if excluded_instances is None:
         excluded_instances = set()
 
-    if len(base_urls) == 1:
-        if base_urls[0] not in excluded_instances:
-            return base_urls[0]
-        raise HTTPException(
-            status_code=503,
-            detail="No available backend instances for this service"
-            )
+    eligible_instances = []
+
+    current_timestamp = int(datetime.now(timezone.utc).timestamp())
+
+    for url in base_urls:
+
+        if url in excluded_instances:
+            continue
+
+        circuit = CIRCUIT_CONFIG[url]
+        status = circuit['status']
+
+        if status == CLOSED_STATUS:
+            eligible_instances.append(url)
+
+        elif status == OPENED_STATUS:
+
+            retry_after = circuit['retry_after']
+
+            if retry_after is not None and current_timestamp >= retry_after:
+                circuit['status'] = HALF_OPENED_STATUS
+
+                if circuit['half_opened_count'] < HALF_OPENED_LIMIT:
+                    eligible_instances.append(url)
+
+        elif status == HALF_OPENED_STATUS:
+
+            if circuit['half_opened_count'] < HALF_OPENED_LIMIT:
+                eligible_instances.append(url)
+
+    return eligible_instances
+
+def reserve_instance(url):
+    if CIRCUIT_CONFIG[url]['status'] == HALF_OPENED_STATUS:
+        CIRCUIT_CONFIG[url]['half_opened_count'] += 1
+
+    return url
+
+async def update_circuit_state(base_url, circuit_lock, is_half_open_probe, success):
+    async with circuit_lock:
+
+        circuit = CIRCUIT_CONFIG[base_url]
+
+        if is_half_open_probe:
+            circuit['half_opened_count'] -= 1
+
+        if success:
+            circuit['failure_count'] = 0
+
+            if is_half_open_probe:
+                circuit['status'] = CLOSED_STATUS
+                circuit['retry_after'] = None
+
+        else:
+            circuit['failure_count'] += 1
+
+            if (
+                is_half_open_probe
+                or circuit['failure_count'] >= FAILURE_THRESHOLD
+            ):
+                circuit['status'] = OPENED_STATUS
+                circuit['retry_after'] = (
+                    int(datetime.now(timezone.utc).timestamp())
+                    + RECOVERY_TIMEOUT
+                )
+
+async def release_half_open_slot(base_url, circuit_lock):
+    async with circuit_lock:
+        circuit = CIRCUIT_CONFIG[base_url]
+
+        if (
+                circuit['status'] == HALF_OPENED_STATUS
+                and circuit['half_opened_count'] > 0
+        ):
+            circuit['half_opened_count'] -= 1
+
+
+
+async def get_target_url(base_urls, service_name, circuit_lock, excluded_instances=None):
+
+    if excluded_instances is None:
+        excluded_instances = set()
+
+    # if len(base_urls) == 1:
+    #     url = base_urls[0]
+    #     if CIRCUIT_CONFIG[url]['status'] == CLOSED_STATUS:
+    #         return url
+    #
+    #     elif CIRCUIT_CONFIG[url]['status'] == OPENED_STATUS and\
+    #             int(datetime.now().timestamp()) >= CIRCUIT_CONFIG[url]['retry_after']:
+    #         CIRCUIT_CONFIG[url]['status'] = HALF_OPENED_STATUS
+    #         return url
+    #
+    #     raise HTTPException(
+    #         status_code=503,
+    #         detail="No available backend instances for this service"
+    #         )
 
     global FASTEST_SERVER, FASTEST_SERVER_REQUEST_COUNT, SEQUENCE
 
-    warmup_complete = all(
-        len(INSTANCE_METRICS[url]) == ROLLING_WINDOW_SIZE
-        for url in base_urls
-    )
+    async with circuit_lock:
 
-    if not warmup_complete:
-        expected_pool = base_urls
-        missing_instances = [
-            url for url in expected_pool
-            if url not in ROUND_ROBBIN_QUEUE[service_name]
-        ]
+        eligible_instances = get_eligible_instances(
+            base_urls,
+            excluded_instances
+        )
 
-        ROUND_ROBBIN_QUEUE[service_name].extend(missing_instances)
-
-        if not ROUND_ROBBIN_QUEUE[service_name]:
+        # print(f"eligible instances {eligible_instances}")
+        if not eligible_instances:
+            # print("from line 645")
             raise HTTPException(
                 status_code=503,
                 detail="No available backend instances for this service"
             )
+        # If only one backend is eligible, use it directly.
+        if len(eligible_instances) == 1:
+            return reserve_instance(eligible_instances[0])
 
-        queue = ROUND_ROBBIN_QUEUE[service_name]
-        queue_length = len(queue)
-
-        for _ in range(queue_length):
-            candidate_url = queue.popleft()
-            queue.append(candidate_url)
-
-            if candidate_url not in excluded_instances:
-                return candidate_url
-
-        raise HTTPException(
-            status_code=503,
-            detail="No available backend instances for this service"
+        warmup_complete = all(
+            len(INSTANCE_METRICS[url]) == ROLLING_WINDOW_SIZE
+            for url in eligible_instances
         )
 
-
-
-    else:
-        # Assumed windows of each instance to be full
-        # Calculate average response time
-        if not SEQUENCE[service_name]:
-            min_avg_time = float("inf")
-
-
-            for url in base_urls:
-
-                average_time = sum(INSTANCE_METRICS[url]) / ROLLING_WINDOW_SIZE
-                average_time = round(average_time, 2)
-
-
-                if average_time < min_avg_time:
-                    FASTEST_SERVER[service_name] = url
-                    min_avg_time = average_time
-
-
-            FASTEST_SERVER_REQUEST_COUNT[service_name] = int(0.4 * SCHEDULING_CYCLE_SIZE[service_name])
-
-            ROUND_ROBBIN_QUEUE[service_name].clear()
-
-            for url in base_urls:
-                if url != FASTEST_SERVER[service_name]:
-                    ROUND_ROBBIN_QUEUE[service_name].append(url)
-
-
-            SEQUENCE[service_name] = [1] * FASTEST_SERVER_REQUEST_COUNT[service_name]
-            SEQUENCE[service_name].extend([0]*(SCHEDULING_CYCLE_SIZE[service_name]-FASTEST_SERVER_REQUEST_COUNT[service_name]))
-            random.shuffle(SEQUENCE[service_name])
-
-        # else:
-        #     if not excluded_instances:
-        #         for url in base_urls:
-        #             if url != FASTEST_SERVER[service_name] and url not in ROUND_ROBBIN_QUEUE[service_name]:
-        #                 ROUND_ROBBIN_QUEUE[service_name].append(url)
-
-        value = SEQUENCE[service_name].pop(0)
-        if value:
-            fastest_server = FASTEST_SERVER[service_name]
-
-            if fastest_server not in excluded_instances:
-                return fastest_server
-
-            eligible_instances = [
-                url for url in base_urls
-                if url not in excluded_instances
+        if not warmup_complete:
+            expected_pool = eligible_instances
+            missing_instances = [
+                url for url in expected_pool
+                if url not in ROUND_ROBBIN_QUEUE[service_name]
             ]
-            if not eligible_instances:
+
+            ROUND_ROBBIN_QUEUE[service_name].extend(missing_instances)
+
+            if not ROUND_ROBBIN_QUEUE[service_name]:
+                # print("from line 666")
                 raise HTTPException(
                     status_code=503,
                     detail="No available backend instances for this service"
                 )
-
-            fastest_server = min(
-                eligible_instances,
-                key=lambda url: sum(INSTANCE_METRICS[url]) / len(INSTANCE_METRICS[url])
-            )
-
-
-            return fastest_server
-
-        else:
 
             queue = ROUND_ROBBIN_QUEUE[service_name]
             queue_length = len(queue)
 
             for _ in range(queue_length):
                 candidate_url = queue.popleft()
-
-                # Your implementation here
-                if candidate_url not in excluded_instances:
-                    queue.append(candidate_url)
-                    return candidate_url
-
                 queue.append(candidate_url)
 
-            raise HTTPException(status_code=503,
-                                detail="No available backend instances for this service")
+                if candidate_url in eligible_instances:
+                    return reserve_instance(candidate_url)
+
+            # print("from line 683")
+            raise HTTPException(
+                status_code=503,
+                detail="No available backend instances for this service"
+            )
+
+
+
+        else:
+            # Assumed windows of each instance to be full
+            # Calculate average response time
+            if not SEQUENCE[service_name]:
+                min_avg_time = float("inf")
+
+
+                for url in eligible_instances:
+
+                    average_time = sum(INSTANCE_METRICS[url]) / ROLLING_WINDOW_SIZE
+                    average_time = round(average_time, 2)
+
+
+                    if average_time < min_avg_time:
+                        FASTEST_SERVER[service_name] = url
+                        min_avg_time = average_time
+
+
+                FASTEST_SERVER_REQUEST_COUNT[service_name] = int(0.4 * SCHEDULING_CYCLE_SIZE[service_name])
+
+                ROUND_ROBBIN_QUEUE[service_name].clear()
+
+                for url in eligible_instances:
+                    if url != FASTEST_SERVER[service_name]:
+                        ROUND_ROBBIN_QUEUE[service_name].append(url)
+
+
+                SEQUENCE[service_name] = [1] * FASTEST_SERVER_REQUEST_COUNT[service_name]
+                SEQUENCE[service_name].extend([0]*(SCHEDULING_CYCLE_SIZE[service_name]-FASTEST_SERVER_REQUEST_COUNT[service_name]))
+                random.shuffle(SEQUENCE[service_name])
+
+            # else:
+            #     if not excluded_instances:
+            #         for url in base_urls:
+            #             if url != FASTEST_SERVER[service_name] and url not in ROUND_ROBBIN_QUEUE[service_name]:
+            #                 ROUND_ROBBIN_QUEUE[service_name].append(url)
+
+            value = SEQUENCE[service_name].pop(0)
+            if value:
+                fastest_server = FASTEST_SERVER[service_name]
+
+                if fastest_server in eligible_instances:
+                    return reserve_instance(fastest_server)
+
+                # eligible_instances = [
+                #     url for url in eligible_instances
+                #     if url not in excluded_instances
+                # ]
+                # if not eligible_instances:
+                #     raise HTTPException(
+                #         status_code=503,
+                #         detail="No available backend instances for this service"
+                #     )
+
+                fastest_server = min(
+                    eligible_instances,
+                    key=lambda url: sum(INSTANCE_METRICS[url]) / len(INSTANCE_METRICS[url])
+                )
+
+                # print(f"fastest server: {fastest_server}")
+                return reserve_instance(fastest_server)
+
+            else:
+                # print(ROUND_ROBBIN_QUEUE)
+                queue = ROUND_ROBBIN_QUEUE[service_name]
+                queue_length = len(queue)
+
+                # print(f"queue_length: {queue_length}")
+
+                for _ in range(queue_length):
+                    candidate_url = queue.popleft()
+                    # print(f"Eligible instances: {eligible_instances}")
+                    # Your implementation here
+                    if candidate_url in eligible_instances:
+                        queue.append(candidate_url)
+                        return reserve_instance(candidate_url)
+
+                    queue.append(candidate_url)
+
+                # print("from line 767")
+                raise HTTPException(status_code=503,
+                                    detail="No available backend instances for this service")
 
 
 
@@ -794,11 +926,18 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
 
             for attempt in range(MAX_RETRIES + 1):
 
-                base_url = get_target_url(
+                base_url = await get_target_url(
                     base_urls,
                     service_name,
+                    request.app.state.circuit_lock,
                     excluded_instances
                 )
+
+                async with request.app.state.circuit_lock:
+                    is_half_open_probe = (
+                            CIRCUIT_CONFIG[base_url]['status'] == HALF_OPENED_STATUS
+                    )
+                    probe_handled = False
 
                 url = f"{base_url}/{service_name}"
 
@@ -815,53 +954,102 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
                 start = time.perf_counter()
 
                 try:
-                    response = await client.request(
-                        method=method,
-                        url=url,
-                        headers=http_data,
-                        params=request.query_params,
-                        content=content,
-                    )
+                    try:
+                        response = await client.request(
+                            method=method,
+                            url=url,
+                            headers=http_data,
+                            params=request.query_params,
+                            content=content,
+                        )
 
-                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        await update_circuit_state(
+                            base_url,
+                            request.app.state.circuit_lock,
+                            is_half_open_probe,
+                            success=False
+                        )
+                        probe_handled = True
 
-                    excluded_instances.add(base_url)
+                        excluded_instances.add(base_url)
 
-                    logging.warning(
-                        "Backend connection failed | id=%s | backend=%s | attempt=%s",
-                        req_id,
-                        base_url,
-                        attempt + 1,
-                        exc_info=True
-                    )
+                        logging.warning(
+                            "Backend connection failed | id=%s | backend=%s | attempt=%s",
+                            req_id,
+                            base_url,
+                            attempt + 1,
+                            exc_info=True
+                        )
 
-                    if (
-                            attempt == MAX_RETRIES
-                            or len(excluded_instances) == len(base_urls)
-                    ):
-                        raise
+                        if (
+                                attempt == MAX_RETRIES
+                                or len(excluded_instances) == len(base_urls)
+                        ):
+                            raise
 
-                    continue
+                        continue
 
-                # Measure the downstream response time and update metrics for successful responses.
-                duration_ms = (time.perf_counter() - start) * 1000
+                    if 500 <= response.status_code < 600:
 
-                if 200 <= response.status_code < 300:
-                    record_response_time(duration_ms, base_url)
-                    REQUESTS_INSTANCE_WISE[service_name] += 1
+                        await update_circuit_state(
+                            base_url,
+                            request.app.state.circuit_lock,
+                            is_half_open_probe,
+                            success=False
+                        )
 
-                    logging.info(
-                        "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
-                        req_id,
-                        response.status_code,
-                        response.headers.get("content-type"),
-                        len(response.content),
-                    )
+                        probe_handled = True
+                        logging.warning(
+                            "Backend returned server error | id=%s | backend=%s | status=%s",
+                            req_id,
+                            base_url,
+                            response.status_code
+                        )
 
-                break
+                        break
+
+
+
+                    elif response.status_code < 500:
+
+                        # The backend responded, so reset consecutive failures.
+                        await update_circuit_state(
+                            base_url,
+                            request.app.state.circuit_lock,
+                            is_half_open_probe,
+                            success=True
+                        )
+                        probe_handled = True
+
+                        if 200 <= response.status_code < 300:
+                            # Measure the downstream response time and update metrics for successful responses.
+                            duration_ms = (time.perf_counter() - start) * 1000
+                            record_response_time(duration_ms, base_url)
+                            REQUESTS_INSTANCE_WISE[service_name] += 1
+
+                            logging.info(
+                                "Downstream response | id=%s | status=%s | content_type=%s | bytes=%s",
+                                req_id,
+                                response.status_code,
+                                response.headers.get("content-type"),
+                                len(response.content),
+                            )
+
+                        break
+
+                finally:
+                    # Release the HALF-OPEN probe slot if the attempt was not handled.
+                    # print(CIRCUIT_CONFIG[base_url])
+                    if is_half_open_probe and not probe_handled:
+                        await release_half_open_slot(
+                            base_url,
+                            request.app.state.circuit_lock
+                        )
+
         finally:
-            # Release the client's concurrency slot, including when forwarding fails.
             await release_client_slot(client_type)
+
 
         # Return the downstream response with its status and body, plus gateway rate-limit headers.
         return Response(
@@ -878,6 +1066,7 @@ async def general_gateway(request: Request, url_path, client_details=Depends(ver
             "HTTP connection pool exhausted | id=%s",
             getattr(request.state, "request_id", "unknown"),
         )
+        # print("from line 1062")
         raise HTTPException(
             status_code=503,
             detail="Gateway connection pool exhausted",
