@@ -54,8 +54,10 @@ CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    filename="app.log"
+    # filename="app.log",
+    handlers=[logging.FileHandler("app.log"), logging.StreamHandler()],
 )
+
 
 # --------------------------------------------------
 # BACKEND SERVICE CONFIGURATION
@@ -305,6 +307,20 @@ READ_TIMEOUT = float(os.getenv("READ_TIMEOUT", 30.0))
 WRITE_TIMEOUT = float(os.getenv("WRITE_TIMEOUT", 30.0))
 POOL_TIMEOUT = float(os.getenv("POOL_TIMEOUT", 10.0))
 
+# Health Configuration setup
+HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", 100))
+HEALTH_CHECK_TIMEOUT = float(os.getenv("HEALTH_CHECK_TIMEOUT", 3))
+HEALTH_CHECK_PATH = "/health"
+
+HEALTH_STATUS = {
+    url: False
+    for instances in BACKEND_POOLS.values()
+    for url in instances
+}
+
+
+
+
 def initialize_client_concurrency():
 
     for client in CLIENT_CONCURRENCY_LIMITS:
@@ -475,9 +491,18 @@ async def lifespan(app: FastAPI):
 
     app.state.http_client = httpx.AsyncClient(timeout=timeout_config)
     logging.info("Shared HTTPX client initialized")
+    task = asyncio.create_task(periodic_task(app.state.http_client))
     try:
         yield
+
     finally:
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            logging.info("Health-check background task cancelled")
+
         await app.state.http_client.aclose()
         logging.info("Shared HTTPX client closed")
 
@@ -530,6 +555,48 @@ def get_backend_url(service_name: str) -> list[str]|None:
 
     return BACKEND_POOLS[service_name]
 
+async def check_backend_health(url: str, client: httpx.AsyncClient):
+    health_url = f"{url}{HEALTH_CHECK_PATH}"
+
+    try:
+        response = await client.get(
+            health_url,
+            timeout=HEALTH_CHECK_TIMEOUT
+        )
+
+        HEALTH_STATUS[url] = response.status_code == 200
+        logging.info(
+            "Backend health status | backend=%s | healthy=%s",
+            url,
+            HEALTH_STATUS[url]
+        )
+
+    except httpx.PoolTimeout:
+        # Gateway-side resource issue; this does not establish
+        # that the backend itself is unhealthy.
+
+        logging.warning("Health check skipped due to HTTP pool exhaustion | backend=%s", url)
+
+
+    except httpx.RequestError:
+        HEALTH_STATUS[url] = False
+        logging.warning("Backend health check failed | backend=%s", url)
+
+
+async def periodic_task(client: httpx.AsyncClient):
+    while True:
+        health_checks = [
+            check_backend_health(url, client)
+            for instances in BACKEND_POOLS.values()
+            for url in instances
+        ]
+
+        await asyncio.gather(*health_checks)
+        print(f"health: {HEALTH_STATUS}")
+        print(f"CIRCUIT_CONFIG: {CIRCUIT_CONFIG}")
+        await asyncio.sleep(HEALTH_CHECK_INTERVAL)
+
+
 def get_eligible_instances(base_urls, excluded_instances=None):
 
     if excluded_instances is None:
@@ -542,6 +609,9 @@ def get_eligible_instances(base_urls, excluded_instances=None):
     for url in base_urls:
 
         if url in excluded_instances:
+            continue
+
+        if not HEALTH_STATUS.get(url, False):
             continue
 
         circuit = CIRCUIT_CONFIG[url]
@@ -600,6 +670,7 @@ async def update_circuit_state(base_url, circuit_lock, is_half_open_probe, succe
                     int(datetime.now(timezone.utc).timestamp())
                     + RECOVERY_TIMEOUT
                 )
+        print(f"circuit :{circuit}")
 
 async def release_half_open_slot(base_url, circuit_lock):
     async with circuit_lock:
@@ -610,7 +681,8 @@ async def release_half_open_slot(base_url, circuit_lock):
                 and circuit['half_opened_count'] > 0
         ):
             circuit['half_opened_count'] -= 1
-
+        print(circuit)
+        print(HEALTH_STATUS[base_url])
 
 
 async def get_target_url(base_urls, service_name, circuit_lock, excluded_instances=None):
