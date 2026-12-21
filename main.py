@@ -308,7 +308,7 @@ WRITE_TIMEOUT = float(os.getenv("WRITE_TIMEOUT", 30.0))
 POOL_TIMEOUT = float(os.getenv("POOL_TIMEOUT", 10.0))
 
 # Health Configuration setup
-HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", 100))
+HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", 10))
 HEALTH_CHECK_TIMEOUT = float(os.getenv("HEALTH_CHECK_TIMEOUT", 3))
 HEALTH_CHECK_PATH = "/health"
 
@@ -318,6 +318,8 @@ HEALTH_STATUS = {
     for url in instances
 }
 
+# Graceful Shutdown setup
+GRACEFUL_SHUTDOWN_TIMEOUT = int(os.getenv("GRACEFUL_SHUTDOWN_TIMEOUT", 10))
 
 
 
@@ -1186,6 +1188,7 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         host="127.0.0.1",
-        port=10002
+        port=10002,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT
     )
     # curl -i -H "X-API-Key: xGRvh2rqo3aCFVtgzWt8jUaraP0I44ALASXofmtsB-4" -X GET http://127.0.0.1:10002/api/products/1
